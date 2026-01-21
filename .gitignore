@@ -1,0 +1,10 @@
+node_modules/
+cookies/
+data/raw/
+data/cleaned/
+data/output/
+data/sources/
+data/pipeline.db
+*.log
+.env
+~/

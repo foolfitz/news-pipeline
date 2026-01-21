@@ -1,0 +1,28 @@
+{
+  "name": "news-pipeline",
+  "version": "0.1.0",
+  "description": "內容蒐集與處理的自動化管道",
+  "type": "module",
+  "scripts": {
+    "login": "node src/cli/login.js",
+    "add-urls": "node src/cli/add-urls.js",
+    "download": "node src/cli/download.js",
+    "translate": "node src/cli/translate.js",
+    "clean": "node src/cli/clean.js",
+    "summarize": "node src/cli/summarize.js",
+    "upload": "node src/cli/upload.js",
+    "pipeline": "node src/cli/pipeline.js",
+    "status": "node src/cli/status.js",
+    "retry": "node src/cli/retry.js",
+    "mcp": "node mcp-server/index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.30.0",
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@mozilla/readability": "^0.5.0",
+    "jsdom": "^24.0.0",
+    "playwright": "^1.40.0",
+    "sql.js": "^1.10.0",
+    "turndown": "^7.1.2"
+  }
+}

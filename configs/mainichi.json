@@ -1,0 +1,34 @@
+{
+  "name": "mainichi",
+  "displayName": "每日新聞",
+  "baseUrl": "https://mainichi.jp",
+
+  "auth": {
+    "type": "cookies",
+    "cookieFile": "./cookies/mainichi.json",
+    "loginUrl": "https://mainichi.jp/signup/accounts/free/login/"
+  },
+
+  "extract": {
+    "method": "readability",
+    "selector": null,
+    "waitFor": 2000,
+    "waitForSelector": null,
+
+    "lead": {
+      "enabled": true,
+      "prompt": "提取文章開頭使用全形空格（　）縮排的第一段作為引言。引言通常是 1-3 句話，濃縮全文重點。"
+    }
+  },
+
+  "clean": {
+    "removeSelectors": [],
+    "keepImages": true
+  },
+
+  "output": {
+    "filenameFrom": "title",
+    "removeEmoji": true,
+    "frontmatter": true
+  }
+}

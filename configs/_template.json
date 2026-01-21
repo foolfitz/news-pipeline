@@ -1,0 +1,35 @@
+{
+  "name": "template",
+  "displayName": "Template Source",
+  "baseUrl": "https://example.com",
+
+  "auth": {
+    "type": "cookies",
+    "cookieFile": "./cookies/template.json",
+    "loginUrl": "https://example.com/login"
+  },
+
+  "extract": {
+    "method": "readability",
+    "selector": null,
+    "waitFor": 2000,
+    "waitForSelector": null,
+
+    "lead": {
+      "_comment": "引言提取配置（用於翻譯階段）",
+      "enabled": false,
+      "prompt": "如何設定：\n1. 下載 2-5 篇樣本文章\n2. 使用 MCP tool: setup_lead_extraction 自動分析引言特徵\n3. 或手動觀察引言的共同特徵（位置、格式、長度）並用自然語言描述\n\n範例提示詞：\n- 日本報紙：「提取文章開頭使用全形空格（　）縮排的第一段作為引言。」\n- 英文報紙：「Extract the first paragraph after the headline, typically in bold, summarizing the key points.\"\n- 部落格：「提取文章的第一段，通常直接開始沒有特殊格式。」"
+    }
+  },
+
+  "clean": {
+    "removeSelectors": [],
+    "keepImages": true
+  },
+
+  "output": {
+    "filenameFrom": "title",
+    "removeEmoji": true,
+    "frontmatter": true
+  }
+}
