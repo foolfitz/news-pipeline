@@ -8,6 +8,8 @@ import { JSDOM } from 'jsdom';
 import TurndownService from 'turndown';
 import fs from 'fs/promises';
 import path from 'path';
+import os from 'os';
+import { spawn, execSync } from 'child_process';
 
 import { loadConfig, loadCookies, getOutputDir } from './utils/config.js';
 import { titleToFilename, urlToFilename } from './utils/filename.js';
@@ -40,8 +42,11 @@ turndown.addRule('fencedCodeBlock', {
 async function extractContent(page, url, config) {
   const html = await page.content();
 
+  // 移除 style 標籤以避免 JSDOM CSS 解析錯誤
+  const cleanHtml = html.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
+
   if (config.extract.method === 'readability') {
-    const dom = new JSDOM(html, { url });
+    const dom = new JSDOM(cleanHtml, { url });
 
     // 移除不需要的元素
     if (config.clean?.removeSelectors?.length > 0) {
@@ -65,7 +70,7 @@ async function extractContent(page, url, config) {
       content_md: markdown,
     };
   } else if (config.extract.method === 'selector' && config.extract.selector) {
-    const dom = new JSDOM(html, { url });
+    const dom = new JSDOM(cleanHtml, { url });
     const element = dom.window.document.querySelector(config.extract.selector);
 
     if (!element) {
@@ -94,7 +99,7 @@ async function extractContent(page, url, config) {
   }
 
   // method === 'full'
-  const dom = new JSDOM(html, { url });
+  const dom = new JSDOM(cleanHtml, { url });
   const title = dom.window.document.querySelector('title')?.textContent || 'Untitled';
   const body = dom.window.document.body;
 
@@ -168,7 +173,23 @@ function checkPaywall(html, source) {
 async function downloadArticle(page, article, config) {
   const { id, url, source } = article;
 
-  await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 });
+  const waitUntil = config.extract.waitUntil || 'networkidle';
+  const timeout = config.extract.timeout || 30000;
+  await page.goto(url, { waitUntil, timeout });
+
+  // 檢查是否遇到 Cloudflare 驗證頁面
+  const title = await page.title();
+  if (title.includes('Just a moment') || title.includes('Checking your browser')) {
+    console.log('    ⏳ 偵測到 Cloudflare 驗證，請在瀏覽器中完成人機驗證...');
+    // 等待頁面標題改變（驗證完成後會跳轉）
+    await page.waitForFunction(
+      () => !document.title.includes('Just a moment') && !document.title.includes('Checking your browser'),
+      { timeout: 120000 } // 最多等 2 分鐘
+    );
+    console.log('    ✓ Cloudflare 驗證完成');
+    // 驗證完成後再等待一下讓頁面完全載入
+    await page.waitForTimeout(2000);
+  }
 
   // 等待頁面載入
   if (config.extract.waitForSelector) {
@@ -271,6 +292,98 @@ function checkCookiesExpiry(cookies) {
   };
 }
 
+// 取得系統 Chrome user data 路徑
+function getChromeUserDataDir() {
+  const platform = os.platform();
+  const homeDir = os.homedir();
+
+  if (platform === 'linux') {
+    return path.join(homeDir, '.config/google-chrome');
+  } else if (platform === 'darwin') {
+    return path.join(homeDir, 'Library/Application Support/Google/Chrome');
+  } else if (platform === 'win32') {
+    return path.join(homeDir, 'AppData/Local/Google/Chrome/User Data');
+  }
+
+  return null;
+}
+
+// 啟動 Chrome 並連接（用於繞過 Cloudflare）
+async function launchAndConnectChrome(profileDir = 'Default', cookies = []) {
+  const originalUserDataDir = getChromeUserDataDir();
+  const tempUserDataDir = path.join(os.tmpdir(), 'news-pipeline-chrome-profile');
+
+  const platform = os.platform();
+  let chromeCmd;
+  if (platform === 'linux') {
+    chromeCmd = 'google-chrome';
+  } else if (platform === 'darwin') {
+    chromeCmd = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  } else if (platform === 'win32') {
+    chromeCmd = 'chrome.exe';
+  }
+
+  // 複製原始 profile 到臨時目錄（保留瀏覽器指紋，繞過 Cloudflare）
+  const originalProfilePath = path.join(originalUserDataDir, profileDir);
+  const tempProfilePath = path.join(tempUserDataDir, profileDir);
+
+  console.log('複製 Chrome profile 以繞過 Cloudflare...');
+  try {
+    execSync(`mkdir -p "${tempUserDataDir}"`, { stdio: 'ignore' });
+    execSync(`rsync -a --delete --exclude='Cache' --exclude='Code Cache' --exclude='GPUCache' --exclude='Service Worker' --exclude='File System' "${originalProfilePath}/" "${tempProfilePath}/"`, { stdio: 'ignore' });
+    const localStateSrc = path.join(originalUserDataDir, 'Local State');
+    const localStateDst = path.join(tempUserDataDir, 'Local State');
+    execSync(`cp "${localStateSrc}" "${localStateDst}" 2>/dev/null || true`, { stdio: 'ignore' });
+  } catch (e) {
+    console.log(`警告: 無法複製 profile，將使用空白 profile`);
+  }
+
+  // 啟動 Chrome 參數
+  const chromeArgs = [
+    `--remote-debugging-port=9222`,
+    `--user-data-dir=${tempUserDataDir}`,
+    `--profile-directory=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-blink-features=AutomationControlled',
+  ];
+
+  const chromeProcess = spawn(chromeCmd, chromeArgs, {
+    detached: true,
+    stdio: 'ignore',
+  });
+  chromeProcess.unref();
+
+  // 等待 Chrome 啟動
+  let browser = null;
+  console.log('等待 Chrome 啟動...');
+
+  for (let i = 0; i < 30; i++) {
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      browser = await chromium.connectOverCDP('http://localhost:9222');
+      console.log('✓ 已連接到 Chrome');
+      break;
+    } catch (e) {
+      // 繼續等待
+    }
+  }
+
+  if (!browser) {
+    throw new Error('無法連接到 Chrome，請確認已關閉所有 Chrome 視窗');
+  }
+
+  // 取得 context 並加入 cookies
+  const contexts = browser.contexts();
+  const context = contexts[0] || await browser.newContext();
+
+  if (cookies.length > 0) {
+    await context.addCookies(cookies);
+  }
+
+  return { browser, context };
+}
+
 /**
  * 執行下載
  * @param {string} source - 來源 ID
@@ -318,14 +431,28 @@ export async function runDownload(source, options = {}) {
   }
 
   // 啟動瀏覽器
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext();
+  let browser, context, page;
+  const useConnect = config.browser?.useConnect === true;
 
-  if (cookies.length > 0) {
-    await context.addCookies(cookies);
+  if (useConnect) {
+    // 使用系統 Chrome profile（繞過 Cloudflare）
+    const result = await launchAndConnectChrome('Default', cookies);
+    browser = result.browser;
+    context = result.context;
+    const existingPages = context.pages();
+    page = existingPages.length > 0 ? existingPages[0] : await context.newPage();
+  } else {
+    // 使用 Playwright 內建瀏覽器
+    const headless = config.browser?.headless !== false; // 預設 true
+    browser = await chromium.launch({ headless });
+    context = await browser.newContext();
+
+    if (cookies.length > 0) {
+      await context.addCookies(cookies);
+    }
+
+    page = await context.newPage();
   }
-
-  const page = await context.newPage();
 
   let success = 0;
   let failed = 0;

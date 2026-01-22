@@ -18,7 +18,7 @@ import path from 'path';
 
 function parseArgs() {
   const args = process.argv.slice(2);
-  const options = { source: null, useChrome: false, useConnect: false };
+  const options = { source: null, useChrome: false, useConnect: false, profile: 'Default' };
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--source' && args[i + 1]) {
@@ -28,6 +28,9 @@ function parseArgs() {
       options.useChrome = true;
     } else if (args[i] === '--connect') {
       options.useConnect = true;
+    } else if (args[i] === '--profile' && args[i + 1]) {
+      options.profile = args[i + 1];
+      i++;
     }
   }
 
@@ -57,11 +60,10 @@ function getChromeProfilePath() {
 }
 
 // 啟動 Chrome 並連接
-async function launchAndConnectChrome() {
-  const userDataDir = getChromeUserDataDir();
-  if (!userDataDir) {
-    throw new Error('無法偵測系統 Chrome user data 路徑');
-  }
+async function launchAndConnectChrome(profileDir = 'Default', loginUrl = null) {
+  const originalUserDataDir = getChromeUserDataDir();
+  // 使用專用的 user data 目錄（Chrome 不允許在預設目錄上啟用 remote debugging）
+  const tempUserDataDir = path.join(os.tmpdir(), 'news-pipeline-chrome-profile');
 
   const platform = os.platform();
   let chromeCmd;
@@ -74,31 +76,50 @@ async function launchAndConnectChrome() {
   }
 
   console.log('正在啟動 Chrome...');
-  console.log(`User Data Dir: ${userDataDir}`);
+  console.log(`User Data Dir: ${tempUserDataDir} (臨時目錄)`);
   console.log(`Chrome 命令: ${chromeCmd}`);
   console.log('');
-  console.log('注意: 請先關閉所有 Chrome 視窗');
+
+  // 複製原始 profile 到臨時目錄（保留瀏覽器指紋，繞過 Cloudflare）
+  const originalProfilePath = path.join(originalUserDataDir, profileDir);
+  const tempProfilePath = path.join(tempUserDataDir, profileDir);
+
+  console.log(`複製 Chrome profile: ${originalProfilePath} -> ${tempProfilePath}`);
+  try {
+    const { execSync } = await import('child_process');
+    // 建立臨時目錄
+    execSync(`mkdir -p "${tempUserDataDir}"`, { stdio: 'ignore' });
+    // 複製 profile（排除大型快取檔案以加快速度）
+    execSync(`rsync -a --delete --exclude='Cache' --exclude='Code Cache' --exclude='GPUCache' --exclude='Service Worker' --exclude='File System' "${originalProfilePath}/" "${tempProfilePath}/"`, { stdio: 'ignore' });
+    console.log('✓ Profile 複製完成');
+    // 複製 Local State 檔案（包含 profile 設定）
+    const localStateSrc = path.join(originalUserDataDir, 'Local State');
+    const localStateDst = path.join(tempUserDataDir, 'Local State');
+    execSync(`cp "${localStateSrc}" "${localStateDst}" 2>/dev/null || true`, { stdio: 'ignore' });
+  } catch (e) {
+    console.log(`警告: 無法複製 profile (${e.message})，將使用空白 profile`);
+  }
   console.log('');
 
-  // 啟動 Chrome
-  const chromeProcess = spawn(chromeCmd, [
+  // 啟動 Chrome 參數
+  const chromeArgs = [
     `--remote-debugging-port=9222`,
-    `--user-data-dir=${userDataDir}`,
-  ], {
+    `--user-data-dir=${tempUserDataDir}`,
+    `--profile-directory=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-blink-features=AutomationControlled',
+  ];
+
+  // 如果有登入 URL，直接開啟
+  if (loginUrl) {
+    chromeArgs.push(loginUrl);
+  }
+
+  // 啟動 Chrome（使用 ignore 避免 pipe 阻塞）
+  const chromeProcess = spawn(chromeCmd, chromeArgs, {
     detached: true,
-    stdio: 'pipe',
-  });
-
-  // 監聽錯誤
-  chromeProcess.on('error', (err) => {
-    console.error('Chrome 啟動失敗:', err.message);
-  });
-
-  chromeProcess.stderr.on('data', (data) => {
-    const msg = data.toString();
-    if (msg.includes('DevTools')) {
-      console.log('Chrome DevTools 已啟動');
-    }
+    stdio: 'ignore',
   });
 
   chromeProcess.unref();
@@ -138,7 +159,7 @@ async function launchAndConnectChrome() {
 }
 
 async function main() {
-  const { source, useChrome, useConnect } = parseArgs();
+  const { source, useChrome, useConnect, profile } = parseArgs();
 
   if (!source) {
     console.error('Usage:');
@@ -149,6 +170,7 @@ async function main() {
     console.error('Options:');
     console.error('  --chrome    使用系統 Chrome（需先關閉所有 Chrome）');
     console.error('  --connect   使用系統 Chrome profile（支援 Google OAuth，需先關閉所有 Chrome）');
+    console.error('  --profile   指定 Chrome profile 名稱（預設: Default，可用 chrome://version 查看）');
     console.error('');
     console.error('Example:');
     console.error('  npm run login -- --source mainichi --connect');
@@ -184,8 +206,10 @@ async function main() {
   if (useConnect) {
     // 自動啟動 Chrome 並連接
     try {
-      browser = await launchAndConnectChrome();
-      context = browser.contexts()[0] || await browser.newContext();
+      browser = await launchAndConnectChrome(profile, config.auth.loginUrl);
+      const contexts = browser.contexts();
+      console.log(`找到 ${contexts.length} 個 context`);
+      context = contexts[0] || await browser.newContext();
       console.log('已連接到 Chrome');
       console.log('');
     } catch (e) {
@@ -237,8 +261,24 @@ async function main() {
     context = await browser.newContext();
   }
 
-  const page = await context.newPage();
-  await page.goto(config.auth.loginUrl);
+  // 取得或建立頁面
+  let page;
+  const existingPages = context.pages();
+  console.log(`找到 ${existingPages.length} 個現有頁面`);
+
+  if (existingPages.length > 0) {
+    // 使用現有頁面
+    page = existingPages[0];
+    console.log(`使用現有頁面: ${page.url()}`);
+  } else {
+    // 建立新頁面
+    page = await context.newPage();
+    console.log('已建立新頁面');
+  }
+
+  console.log(`正在導航到: ${config.auth.loginUrl}`);
+  await page.goto(config.auth.loginUrl, { waitUntil: 'domcontentloaded' });
+  console.log('頁面已載入');
 
   // 等待使用者手動登入
   console.log('請在瀏覽器中完成登入...');

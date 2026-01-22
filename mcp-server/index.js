@@ -203,6 +203,36 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           required: ['source', 'prompt'],
         },
       },
+      {
+        name: 'setup_source',
+        description: '設定新來源的完整流程。會自動偵測 URL、建立設定、檢查登入狀態，並引導用戶完成設定',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            url: {
+              type: 'string',
+              description: '範例文章 URL（用於偵測來源）',
+            },
+            source: {
+              type: 'string',
+              description: '來源 ID（可選，若不提供會從 URL 自動產生）',
+            },
+            displayName: {
+              type: 'string',
+              description: '顯示名稱（可選）',
+            },
+            requiresLogin: {
+              type: 'boolean',
+              description: '是否需要登入（可選，預設 false）',
+            },
+            useConnect: {
+              type: 'boolean',
+              description: '是否使用 Chrome connect 模式繞過 Cloudflare（可選，預設 false）',
+            },
+          },
+          required: ['url'],
+        },
+      },
     ],
   };
 });
@@ -257,7 +287,48 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!args?.source) {
           throw new Error('缺少必要參數: source');
         }
+
+        // 先檢查登入狀態
+        const loginStatus = await checkLoginStatus(args.source);
+        if (loginStatus.needsLogin) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'LOGIN_REQUIRED',
+                  message: loginStatus.message,
+                  action: `請先執行登入: npm run login -- --source ${args.source} --connect`,
+                  hint: '登入完成後再執行下載',
+                }, null, 2),
+              },
+            ],
+          };
+        }
+
+        // 檢查是否有待處理的文章
+        const pending = await getPendingArticles(args.source, 'pending', 1);
+        if (pending.length === 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  message: '沒有待下載的文章',
+                  hint: '請先使用 add_urls 新增文章 URL',
+                }, null, 2),
+              },
+            ],
+          };
+        }
+
         const result = await runDownload(args.source, { limit: args.limit });
+
+        // 如果有失敗，提供提示
+        if (result.failed > 0) {
+          result.hint = `有 ${result.failed} 篇文章下載失敗，可使用 retry_errors 重試`;
+        }
+
         return {
           content: [
             {
@@ -358,6 +429,140 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 null,
                 2
               ),
+            },
+          ],
+        };
+      }
+
+      case 'setup_source': {
+        if (!args?.url) {
+          throw new Error('缺少必要參數: url');
+        }
+
+        const steps = [];
+        const nextActions = [];
+
+        // Step 1: 偵測來源
+        const detected = await detectSourceFromUrl(args.url);
+
+        if (detected.found) {
+          // 來源已存在
+          steps.push({
+            step: 1,
+            action: '偵測來源',
+            result: `已存在來源: ${detected.source}`,
+          });
+
+          // 檢查登入狀態
+          const loginStatus = await checkLoginStatus(detected.source);
+          steps.push({
+            step: 2,
+            action: '檢查登入狀態',
+            result: loginStatus.message,
+          });
+
+          if (loginStatus.needsLogin) {
+            nextActions.push({
+              action: 'LOGIN',
+              command: `npm run login -- --source ${detected.source} --connect`,
+              description: '請執行登入以取得 cookies',
+            });
+          }
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  status: 'SOURCE_EXISTS',
+                  source: detected.source,
+                  steps,
+                  nextActions,
+                  hint: loginStatus.needsLogin
+                    ? '來源已存在但需要登入，請先完成登入'
+                    : '來源已存在且已登入，可以直接使用 add_urls 新增文章',
+                }, null, 2),
+              },
+            ],
+          };
+        }
+
+        // Step 1: 來源不存在，建立新來源
+        const hostname = new URL(args.url).hostname.replace('www.', '');
+        const sourceId = args.source || hostname.replace(/\./g, '-');
+        const displayName = args.displayName || hostname;
+
+        steps.push({
+          step: 1,
+          action: '偵測來源',
+          result: `未找到來源，將建立新來源: ${sourceId}`,
+        });
+
+        // Step 2: 建立設定檔
+        await createSourceConfig({
+          source: sourceId,
+          baseUrl: `https://${new URL(args.url).hostname}`,
+          displayName,
+          authType: args.requiresLogin ? 'cookies' : 'none',
+        });
+
+        steps.push({
+          step: 2,
+          action: '建立設定檔',
+          result: `已建立 configs/${sourceId}.json`,
+        });
+
+        // Step 3: 如果需要 useConnect，更新設定
+        if (args.useConnect) {
+          const configPath = path.join(__dirname, '../configs', `${sourceId}.json`);
+          const config = JSON.parse(await fs.readFile(configPath, 'utf-8'));
+          config.browser = { useConnect: true };
+          config.extract.waitUntil = 'domcontentloaded';
+          config.extract.waitFor = 5000;
+          await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n');
+
+          steps.push({
+            step: 3,
+            action: '設定 Cloudflare 繞過',
+            result: '已啟用 useConnect 模式',
+          });
+        }
+
+        // 決定下一步動作
+        if (args.requiresLogin) {
+          nextActions.push({
+            action: 'LOGIN',
+            command: `npm run login -- --source ${sourceId} --connect`,
+            description: '請執行登入以取得 cookies（需先關閉所有 Chrome 視窗）',
+          });
+        }
+
+        nextActions.push({
+          action: 'ADD_URLS',
+          command: `使用 add_urls 工具新增文章 URL`,
+          description: '登入完成後，新增要下載的文章 URL',
+        });
+
+        nextActions.push({
+          action: 'DOWNLOAD',
+          command: `使用 run_download 工具開始下載`,
+          description: '新增 URL 後，開始下載文章',
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                status: 'SOURCE_CREATED',
+                source: sourceId,
+                configPath: `configs/${sourceId}.json`,
+                steps,
+                nextActions,
+                hint: args.requiresLogin
+                  ? '來源已建立，請先執行登入指令'
+                  : '來源已建立，可以使用 add_urls 新增文章 URL',
+              }, null, 2),
             },
           ],
         };
