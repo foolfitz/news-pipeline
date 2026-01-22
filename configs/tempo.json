@@ -1,0 +1,23 @@
+{
+  "name": "tempo",
+  "displayName": "Tempo",
+  "baseUrl": "https://www.tempo.co",
+  "auth": {
+    "type": "cookies",
+    "cookieFile": "./cookies/tempo.json",
+    "loginUrl": "https://www.tempo.co/login"
+  },
+  "extract": {
+    "method": "readability",
+    "waitFor": 5000,
+    "waitUntil": "domcontentloaded"
+  },
+  "output": {
+    "filenameFrom": "title",
+    "removeEmoji": true,
+    "frontmatter": true
+  },
+  "browser": {
+    "useConnect": true
+  }
+}
